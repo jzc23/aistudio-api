@@ -48,13 +48,20 @@ from aistudio_api.domain.errors import (
     is_transport_error,
     parse_upstream_grpc_error,
 )
-from aistudio_api.domain.models import ModelOutput
+from aistudio_api.domain.models import (
+    ModelOutput,
+    ThoughtSignatureEvent,
+)
 from aistudio_api.infrastructure.account.account_store import AccountMeta
 from aistudio_api.infrastructure.gateway.client import (
     AIStudioClient,
     PreparedRequest,
 )
+from aistudio_api.infrastructure.gateway.model_defaults import is_gemini4_model
 from aistudio_api.infrastructure.gateway.session import SessionContext
+from aistudio_api.infrastructure.gateway.wire_parser import (
+    is_terminal_wire_finish_reason,
+)
 from aistudio_api.infrastructure.utils.logger import (
     get_logger,
     set_current_request_account,
@@ -80,7 +87,7 @@ _ATG_STREAM_EVENT_TYPES = frozenset(
 # standalone thoughtSignature (unknown kinds render to nothing and must not
 # swallow a pending signature -- upstream fcdc53e tool roundtrip semantics).
 _RENDERABLE_STREAM_EVENT_TYPES = frozenset(
-    {"body", "thinking", "tool_calls", "images", "reasoning_images"}
+    {"body", "thinking", "tool_calls", "images", "reasoning_images", "candidate_part"}
 )
 
 
@@ -343,7 +350,7 @@ class Auth403RetryManager:
                     try:
                         session = getattr(client, "session", None)
                         result = await account_svc.rotate_account_cookies(
-                            active_acc.id, session
+                            active_acc.id, session, respect_backoff=True
                         )
                         if result.get("stale") is True or not (
                             _is_request_generation_current(request_ctx)
@@ -573,7 +580,7 @@ async def handle_attempt_exception(
                             else None
                         )
                         rot_res = await account_svc.rotate_account_cookies(
-                            active_acc.id, session
+                            active_acc.id, session, respect_backoff=True
                         )
                         if rot_res.get("stale") is True or not (
                             _is_request_generation_current(request_ctx)
@@ -972,9 +979,17 @@ async def generate(
                 unwrap = atg.unwrap_response(output, tool_name)
                 output = unwrap.output
 
-            final_fr = to_gemini_finish_reason(
-                output.candidates[0].finish_reason if output.candidates else None
-            )
+            raw_fr = output.candidates[0].finish_reason if output.candidates else None
+            if is_gemini4_model(
+                normalized.model
+            ) and not is_terminal_wire_finish_reason(raw_fr):
+                # Gemini 4 缺终态 finish_reason = 响应不完整,不能伪装成功
+                # (上游 c770aaf / Issue #23-25 语义)
+                raise TransportError(
+                    "Gemini 4 non-streaming response ended without a terminal "
+                    f"finish_reason (got {raw_fr!r})"
+                )
+            final_fr = to_gemini_finish_reason(raw_fr)
             _record_request_rotator_event(
                 "success",
                 model=normalized.model,
@@ -1066,7 +1081,8 @@ async def stream_generation(
     final_usage: dict[str, object] | None = None
     final_finish_reason: str = "STOP"
     latest_response_id: str | None = None
-    buffered_thought_sig: str | None = None
+    buffered_thought_sig: ThoughtSignatureEvent | str | None = None
+    saw_terminal_finish_reason = False
     max_empty = atg.cfg.empty_retries if (atg.enabled and tool_name) else 0
     auth_manager = Auth403RetryManager()
     max_retries = _effective_max_retries()
@@ -1087,6 +1103,7 @@ async def stream_generation(
         final_finish_reason = "STOP"
         latest_response_id = None
         buffered_thought_sig = None
+        saw_terminal_finish_reason = False
         ensured_ctx = await ensure_active_account(stream_attempt, model=model_path)
         effective_ctx = auth_manager.pinned_ctx or (
             ensured_ctx
@@ -1148,7 +1165,8 @@ async def stream_generation(
                         if event_type == "usage":
                             final_usage = text if isinstance(text, dict) else None
                         elif event_type == "finish_reason":
-                            if text not in (None, 0, 22):
+                            if is_terminal_wire_finish_reason(text):
+                                saw_terminal_finish_reason = True
                                 final_finish_reason = (
                                     to_gemini_finish_reason(text)
                                     if isinstance(text, int)
@@ -1173,7 +1191,11 @@ async def stream_generation(
                                     response_id=latest_response_id,
                                 )
                                 has_yielded_data = True
-                            buffered_thought_sig = str(text)
+                            buffered_thought_sig = (
+                                text
+                                if isinstance(text, ThoughtSignatureEvent)
+                                else str(text)
+                            )
                         elif (
                             unwrapper is not None
                             and event_type in _ATG_STREAM_EVENT_TYPES
@@ -1209,6 +1231,41 @@ async def stream_generation(
                             renderable = (
                                 event_type in _RENDERABLE_STREAM_EVENT_TYPES
                             )
+                            attach_sig: str | None = (
+                                str(buffered_thought_sig)
+                                if buffered_thought_sig
+                                else None
+                            )
+                            if (
+                                isinstance(buffered_thought_sig, ThoughtSignatureEvent)
+                                and buffered_thought_sig.standalone
+                            ):
+                                # 载体亲和校验(上游 c770aaf):独立签名的思维/空文本
+                                # 载体属性与目标事件不匹配时,签名先单独发出,
+                                # 不附着到不兼容的事件上
+                                is_thinking_target = event_type in (
+                                    "thinking",
+                                    "reasoning_images",
+                                )
+                                incompatible_affinity = (
+                                    buffered_thought_sig.thought
+                                    != is_thinking_target
+                                    or (
+                                        buffered_thought_sig.empty_text_carrier
+                                        and event_type
+                                        in ("tool_calls", "candidate_part")
+                                    )
+                                )
+                                if incompatible_affinity:
+                                    yield StreamEvent(
+                                        kind="thought_signature",
+                                        payload=buffered_thought_sig,
+                                        model=normalized.model,
+                                        response_id=latest_response_id,
+                                    )
+                                    has_yielded_data = True
+                                    buffered_thought_sig = None
+                                    attach_sig = None
                             if text and renderable:
                                 has_yielded_data = True
                                 if not logged_first_chunk:
@@ -1226,14 +1283,24 @@ async def stream_generation(
                                 payload=text,
                                 model=normalized.model,
                                 response_id=latest_response_id,
-                                thought_signature=buffered_thought_sig,
+                                thought_signature=attach_sig,
                             )
                             # 仅有实际载荷且可渲染的事件才消费签名缓冲;
                             # "done"/None 载荷与未知类型事件不能清空,否则
                             # 尾随独立签名丢失(上游 Issue #15 / fcdc53e)
                             if text and renderable:
                                 buffered_thought_sig = None
-                auth_manager.current_prepared = None
+                    if (
+                        is_gemini4_model(normalized.model)
+                        and not saw_terminal_finish_reason
+                    ):
+                        # Gemini 4 流缺终态 finish_reason = 响应不完整(截断),
+                        # 必须报错重试而非伪装正常结束(上游 c770aaf 语义)
+                        raise TransportError(
+                            "Gemini 4 stream ended without a terminal "
+                            "finish_reason (incomplete response)"
+                        )
+                    auth_manager.current_prepared = None
             except Exception as exc:
                 last_stream_error = exc
                 if (

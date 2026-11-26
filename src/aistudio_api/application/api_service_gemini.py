@@ -63,6 +63,7 @@ from aistudio_api.domain.errors import (
     SessionExpiredError,
     TransportError,
 )
+from aistudio_api.domain.models import CandidatePart, GeneratedImage
 from aistudio_api.infrastructure.gateway.client import AIStudioClient
 from aistudio_api.infrastructure.gateway.session import SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
@@ -110,23 +111,17 @@ async def _do_generate_content(
         model_path=model_path, req=req, client=client, api_format="gemini"
     )
     output = outcome.output
+    cand = output.candidates[0] if output.candidates else None
     return GeminiGenerateContentResponse(
         candidates=[
             GeminiCandidateResponse(
                 content=GeminiContentResponse(
-                    parts=to_gemini_parts(
-                        output.text,
-                        function_calls=output.function_calls,
-                        function_responses=output.function_responses,
-                        thinking=output.thinking,
-                        images=output.images,
-                        reasoning_images=output.reasoning_images,
-                    ),
+                    # 有序 CandidatePart 序列化(上游 c770aaf / Issue #23-25):
+                    # 保留上游原始 part 顺序,不再按 text/fc/images 分桶重排
+                    parts=to_gemini_parts(cand.parts if cand else []),
                 ),
                 finishReason=to_gemini_finish_reason(
-                    output.candidates[0].finish_reason
-                    if output.candidates
-                    else None
+                    cand.finish_reason if cand else None
                 ),
                 index=0,
             )
@@ -215,44 +210,71 @@ def format_sse_event(
     if not text:
         return None
 
-    parts: list[dict[str, object]] = []
+    candidate_parts: list[CandidatePart] = []
     if event_type == "body":
-        p: dict[str, object] = {"text": str(text)}
-        if thought_signature:
-            p["thoughtSignature"] = thought_signature
-        parts.append(p)
+        candidate_parts.append(
+            CandidatePart(
+                kind="text",
+                text=str(text),
+                has_text=True,
+                thought_signature=thought_signature or "",
+            )
+        )
     elif event_type == "thinking":
-        p = {"text": str(text), "thought": True}
-        if thought_signature:
-            p["thoughtSignature"] = thought_signature
-        parts.append(p)
+        candidate_parts.append(
+            CandidatePart(
+                kind="thinking",
+                text=str(text),
+                has_text=True,
+                thought=True,
+                thought_signature=thought_signature or "",
+            )
+        )
     elif event_type == "tool_calls":
         fc_list = text if isinstance(text, list) else []
-        parts = [
-            part.model_dump(mode="json", exclude_none=True)
-            for part in to_gemini_parts("", function_calls=fc_list)
-        ]
+        for fc in fc_list:
+            if isinstance(fc, dict):
+                candidate_parts.append(CandidatePart(kind="function_call", payload=fc))
     elif event_type == "images":
         img_list = text if isinstance(text, list) else []
-        parts = [
-            part.model_dump(mode="json", exclude_none=True)
-            for part in to_gemini_parts("", images=img_list)
-        ]
+        for img in img_list:
+            if isinstance(img, GeneratedImage):
+                candidate_parts.append(CandidatePart(kind="image", image=img))
     elif event_type == "reasoning_images":
         r_img_list = text if isinstance(text, list) else []
-        parts = [
-            part.model_dump(mode="json", exclude_none=True)
-            for part in to_gemini_parts("", reasoning_images=r_img_list)
-        ]
+        for img in r_img_list:
+            if isinstance(img, GeneratedImage):
+                candidate_parts.append(
+                    CandidatePart(kind="reasoning_image", thought=True, image=img)
+                )
+    elif event_type == "candidate_part" and isinstance(text, CandidatePart):
+        candidate_parts.append(text)
     elif event_type == "thought_signature":
-        parts = [{"thoughtSignature": str(text)}]
+        # 载荷可为 ThoughtSignatureEvent(str 子类,带载体亲和属性)或纯 str
+        sig_thought = bool(getattr(text, "thought", False))
+        sig_empty_text = bool(getattr(text, "empty_text_carrier", False))
+        candidate_parts.append(
+            CandidatePart(
+                kind="standalone_signature",
+                has_text=sig_empty_text,
+                thought=sig_thought,
+                thought_signature=str(text),
+            )
+        )
     else:
         return None
 
-    if (
-        thought_signature
-        and parts
-        and event_type in ("tool_calls", "images", "reasoning_images")
+    parts = [
+        part.model_dump(mode="json", exclude_none=True)
+        for part in to_gemini_parts(candidate_parts, allow_empty_fallback=False)
+    ]
+    if not parts:
+        return None
+    if thought_signature and event_type in (
+        "tool_calls",
+        "images",
+        "reasoning_images",
+        "candidate_part",
     ):
         existing_signature = parts[0].get("thoughtSignature")
         if not existing_signature:
