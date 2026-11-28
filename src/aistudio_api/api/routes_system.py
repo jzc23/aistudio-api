@@ -142,6 +142,16 @@ async def stats():
     return stats_response()
 
 
+@protected_router.get("/upstream-keepalive")
+async def upstream_keepalive_status() -> dict[str, object]:
+    """Google 上游 HTTP/2 PING 保活的进程内协议计数（不含请求与凭据细节）。"""
+    from aistudio_api.infrastructure.gateway.transport import (
+        get_upstream_keepalive_status,
+    )
+
+    return dict(get_upstream_keepalive_status())
+
+
 # ========== 调度与配额管理 API ==========
 
 

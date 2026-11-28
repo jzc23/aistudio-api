@@ -226,3 +226,16 @@ async def test_create_duplicate_api_key_returns_409(tmp_path, monkeypatch):
                 "/api-keys", json={"name": "k2", "key": "sk-dup-test-key"}
             )
             assert r2.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_upstream_keepalive_status_endpoint():
+    async with _client() as client:
+        resp = await client.get("/upstream-keepalive")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["enabled"] is True
+        assert isinstance(data["installed"], bool)
+        assert data["interval_seconds"] >= 5.0
+        assert isinstance(data["pings_sent"], int)
+        assert isinstance(data["acks_received"], int)
